@@ -153,6 +153,19 @@ with st.sidebar:
     leverage = st.slider("Intraday Leverage (x)", 1, 5, 5)
     max_concurrent = st.slider("Max Concurrent Open Trades (0 = Unlimited)", 0, 8, 4)
     risk_per_trade = st.slider("Risk Unit Per Trade (₹)", 200, 1000, 600, step=50)
+    min_sl_pct = st.slider(
+        "Min Stop-Loss Distance (%) [Tweak 1]",
+        min_value=0.45,
+        max_value=1.20,
+        value=0.75,
+        step=0.05,
+        help="Raised from 0.55% to 0.75% to prevent 1-bar micro-wick stop-outs while keeping ₹ risk capped.",
+    )
+    dedup_sector_per_bar = st.checkbox(
+        "Max 1 Entry Per Sector Per 15m Bar [Tweak 2]",
+        value=True,
+        help="Blocks simultaneous correlated double-entries (e.g., CANBK + PNB on the exact same 15m candle).",
+    )
     daily_loss_limit = st.number_input(
         "Daily Loss Circuit Breaker (₹)",
         min_value=300,
@@ -219,7 +232,7 @@ with st.sidebar:
         ],
     )
 
-    run_btn = st.button("🚀 Run V9 Backtest (10:00–11:15 + -₹1,200 Breaker)", type="primary", use_container_width=True)
+    run_btn = st.button("🚀 Run V9 Backtest (With Zero-Harm Tweaks)", type="primary", use_container_width=True)
 
 
 def is_in_entry_window(clk: time, mode: str) -> bool:
@@ -280,6 +293,8 @@ def run_v9_backtest():
 
     # 3. Scan for Asymmetric Setups inside the Selected Entry Window
     cands_by_day = {}
+    sl_floor_ratio = min_sl_pct / 100.0
+
     for sec_idx in selected_sectors:
         is_unmapped_group = (sec_idx == "UNMAPPED_HIGH_VOL")
         sec_map = broad_market_map if is_unmapped_group else sector_data.get(sec_idx, {})
@@ -360,7 +375,8 @@ def run_v9_backtest():
 
                     if side:
                         struct_dist = abs(close_p - ema21_p) + (0.4 * float(row["ATR"]))
-                        risk_dist = max(struct_dist, close_p * 0.0055)
+                        # Tweak 1: 0.75% minimum stop-loss floor (configurable via min_sl_pct)
+                        risk_dist = max(struct_dist, close_p * sl_floor_ratio)
                         cands_by_day.setdefault(day, []).append({
                             "entry_clock": clk,
                             "symbol": sym,
@@ -372,10 +388,11 @@ def run_v9_backtest():
                         })
                         break  # Max 1 signal per symbol per day
 
-    # 4. Chronological Execution with Slot Pooling & -₹1,200 Daily Circuit Breaker
+    # 4. Chronological Execution with Slot Pooling, Same-Bar Sector Dedup & -₹1,200 Circuit Breaker
     trades = []
     breaker_trigger_days = set()
     blocked_by_breaker = 0
+    blocked_by_sector_dedup = 0
     margin_per_slot = (capital / max_concurrent) if max_concurrent > 0 else capital
 
     for day, day_cands in sorted(cands_by_day.items()):
@@ -463,12 +480,17 @@ def run_v9_backtest():
                 breaker_tripped = True
                 breaker_trigger_days.add(day)
 
-            # Evaluate new candidates at this clock
+            # Tweak 2: Track sectors entered on this exact 15m candle (keeps highest vol_ratio per sector)
+            sectors_entered_this_bar = set()
+
             for cand in [c for c in day_cands if c["entry_clock"] == clk]:
                 if breaker_tripped:
                     blocked_by_breaker += 1
                     continue
                 if cand["symbol"] in used_symbols:
+                    continue
+                if dedup_sector_per_bar and cand["sector"] in sectors_entered_this_bar:
+                    blocked_by_sector_dedup += 1
                     continue
                 if max_concurrent > 0 and len(active_positions) >= max_concurrent:
                     break
@@ -492,6 +514,7 @@ def run_v9_backtest():
                         "entry_time": clk.strftime("%H:%M"), "locked": False,
                     })
                     used_symbols.add(cand["symbol"])
+                    sectors_entered_this_bar.add(cand["sector"])
 
     if not trades:
         st.warning("No trades triggered with current parameters.")
@@ -509,18 +532,19 @@ def run_v9_backtest():
 
     st.success(
         f"Scanned {len(stock_frames)} stocks ({session_mode}) • "
-        f"Circuit Breaker (-₹{daily_loss_limit}) triggered on {len(breaker_trigger_days)} day(s), blocking {blocked_by_breaker} follow-on entries."
+        f"Min SL Floor: {min_sl_pct:.2f}% • Same-Bar Sector Duplicates Blocked: {blocked_by_sector_dedup} • "
+        f"Circuit Breaker (-₹{daily_loss_limit}) triggered on {len(breaker_trigger_days)} day(s)."
     )
     c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("Net P&L (After ₹60 Fees)", f"₹{net_pnl:,.2f}", delta=f"Gross: ₹{gross_pnl:,.2f}")
+    c1.metric(f"Net P&L (After ₹{fee_per_cycle} Fees)", f"₹{net_pnl:,.2f}", delta=f"Gross: ₹{gross_pnl:,.2f}")
     c2.metric("Total Trades", total_trades, delta=f"Fees: -₹{total_fees:,}")
     c3.metric("Win Rate (Net > ₹0)", f"{win_rate:.1f}%")
     c4.metric("Profit Factor", f"{pf:.2f}")
     c5.metric("Avg Net Trade", f"₹{res_df['Net P&L'].mean():,.2f}")
-    c6.metric("Breaker Halts", f"{len(breaker_trigger_days)} Days", delta=f"{blocked_by_breaker} trades blocked")
+    c6.metric("Sector Dupes Blocked", blocked_by_sector_dedup, delta=f"Breaker: {len(breaker_trigger_days)}d")
 
     res_df["Equity Curve (₹)"] = capital + res_df["Net P&L"].cumsum()
-    st.subheader("Chronological Equity Curve (Net After ₹60 Round-Trip Fees)")
+    st.subheader(f"Chronological Equity Curve (Net After ₹{fee_per_cycle} Round-Trip Fees)")
     st.line_chart(res_df["Equity Curve (₹)"])
 
     col_a, col_b, col_c = st.columns(3)
