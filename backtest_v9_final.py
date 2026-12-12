@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 
 st.set_page_config(page_title="V9 NIFTY-500 Backtester (10:00–11:15 Window + Circuit Breaker)", layout="wide")
-st.title("🚀 V9 Asymmetric Strategy Backtester — 10:00–11:15 Window + Daily Circuit Breaker")
+st.title("🚀 V9 Asymmetric Strategy Backtester — 10:00–11:15 Window + Daily Circuit Breaker+New")
 st.caption("V9-BUY (Pure Hold) + V9-SHORT (1:2 Sniper) • 10:00–11:15 AM IST Power Window • -₹1,200 Daily Loss Circuit Breaker")
 
 SSL_CTX = ssl.create_default_context()
